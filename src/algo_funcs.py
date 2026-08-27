@@ -253,6 +253,26 @@ def wavelet_denoise_single_image(image_data):
     result[..., IMAGE_CHANNEL] = np.array(image_est * 255, dtype=np.uint8)
     return result
 
+def background_subtracted_stack(images, clip_threshold=0.0,
+                                percentile=99, subtract_floor=True):
+    V = np.stack(images).astype(np.float32)      # fresh array, safe to mutate
+    orig_dtype = np.asarray(images[0]).dtype
+
+    mean_img = V[..., IMAGE_CHANNEL].mean(axis=0)
+
+    diffs = V[..., IMAGE_CHANNEL] - mean_img
+    diffs = np.clip(diffs, clip_threshold, None)
+
+    if subtract_floor:
+        diffs -= clip_threshold
+
+    active = diffs[diffs > 0]
+    hi = np.percentile(active, percentile) if active.size else 0.0
+    diffs = np.clip(diffs / hi * 255.0, 0, 255) if hi > 0 else np.zeros_like(diffs)
+
+    V[..., IMAGE_CHANNEL] = diffs
+    return [f.astype(orig_dtype) for f in V]
+
 def psf_ncc_all(images, sigma=4, n_workers=None, backend="thread"):
     n_workers = n_workers or os.cpu_count()
     if backend == "thread":

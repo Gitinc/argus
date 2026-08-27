@@ -6,7 +6,22 @@ from matplotlib.collections import LineCollection
 import matplotlib.patheffects as pe
 import os
 
-def calculate_mean_square_displacement(paths):
+def calculate_mean_square_displacement(paths, max_lag=None):
+    msd_list = []
+    for path in paths:
+        path = np.asarray(path, dtype=np.float64)
+        N = len(path)
+        lags = max_lag if max_lag is not None else N - 1
+
+        msd = np.empty(lags)
+        for tau in range(1, lags + 1):
+            diffs = path[tau:] - path[:-tau]
+            squared_disp = np.sum(diffs**2, axis=1)
+            msd[tau - 1] = np.mean(squared_disp)
+        msd_list.append(msd)
+    return msd_list
+
+def calculate_mean_square_displacement_classical(paths):
     msd_list = []
     for path in paths:
         displacements = abs(path - path[0])
