@@ -4,6 +4,8 @@ import matplotlib as mpl
 import matplotlib.pyplot as plt
 from matplotlib.collections import LineCollection
 import matplotlib.patheffects as pe
+from matplotlib.path import Path as MplPath
+from matplotlib.widgets import LassoSelector
 import os
 
 def calculate_mean_square_displacement(paths):
@@ -515,3 +517,176 @@ def plot_normalized_paths(
     ax.tick_params(direction="out", length=2.5)
  
     return fig, ax
+
+def draw_mask(
+    images,
+    frame=0,
+    channel=0,
+    initial_mask=None,
+    contrast_percentiles=(1, 99),
+    mask_color="red",
+    mask_alpha=0.35,
+    figsize=(7.0, 7.0),
+):
+    """Draw a binary mask on an image by hand and return it.
+
+    Works as is in Jupyter on the inline backend (pop-up window), or after
+    ``%matplotlib widget`` (needs ipympl) for in-notebook drawing.
+    With the default inline backend the function opens its own pop-up window
+    (tkinter or Qt) and restores inline plotting when you close it.
+
+    Controls
+    --------
+    Left-drag   : add the outlined region (the outline closes automatically)
+    Right-drag  : erase the outlined region
+    z           : undo the last change
+    x           : clear the whole mask
+    Turn off the toolbar's zoom/pan tool before drawing. Click the figure
+    once if the keys do not respond.
+
+    Parameters
+    ----------
+    images : array
+        A single 2-D image (H, W), or a stack (T, H, W) or (T, H, W, C).
+        For a single multi-channel image, pass ``image[None]``.
+    frame, channel : int
+        What to display from a stack. ``frame`` is ignored for 2-D input.
+    initial_mask : array of shape (H, W), optional
+        Existing mask to continue editing. It is copied, not modified.
+
+    Returns
+    -------
+    mask : ndarray of bool, shape (H, W)
+        ``widget`` backend: returned immediately and then updated IN PLACE as
+        you draw, so use it in a LATER cell, after you have finished drawing.
+        ``mask.copy()`` takes a snapshot.
+        Desktop backends (e.g. ``qt``): the call waits until you close the
+        window, then returns the finished mask.
+    """
+    original_backend = mpl.get_backend()
+    backend = original_backend.lower()
+    is_widget = any(k in backend for k in ("ipympl", "widget", "nbagg", "webagg"))
+    switched = False
+    if not is_widget and (backend == "agg" or "inline" in backend):
+        # Static backend: temporarily open a separate desktop window instead.
+        for candidate in ("tkagg", "qtagg"):
+            try:
+                plt.switch_backend(candidate)
+                switched = True
+                break
+            except Exception:
+                continue
+        if not switched:
+            raise RuntimeError(
+                f"The '{backend}' backend cannot take mouse input and no desktop "
+                "backend (tkinter or PyQt/PySide) is available. Install ipympl and "
+                "run '%matplotlib widget', or 'pip install PyQt5' and try again."
+            )
+
+    try:
+        return _draw_mask_impl(
+            images, frame, channel, initial_mask, contrast_percentiles,
+            mask_color, mask_alpha, figsize, is_widget,
+        )
+    finally:
+        if switched:
+            plt.switch_backend(original_backend)  # put Jupyter's inline plots back
+
+
+def _draw_mask_impl(images, frame, channel, initial_mask, contrast_percentiles,
+                    mask_color, mask_alpha, figsize, is_widget):
+    images = np.asarray(images)
+    if images.ndim == 2:
+        img = images
+    elif images.ndim in (3, 4):
+        img = images[frame]
+        if img.ndim == 3:
+            img = img[..., channel]
+    else:
+        raise ValueError("images must have shape (H, W), (T, H, W) or (T, H, W, C).")
+    H, W = img.shape
+
+    if initial_mask is None:
+        mask = np.zeros((H, W), dtype=bool)
+    else:
+        mask = np.array(initial_mask, dtype=bool)  # always a copy
+        if mask.shape != (H, W):
+            raise ValueError(f"initial_mask must have shape {(H, W)}, got {mask.shape}.")
+
+    low, high = np.percentile(img, contrast_percentiles)
+    if high <= low:
+        high = low + 1
+
+    fig, ax = plt.subplots(figsize=figsize, constrained_layout=True)
+    ax.imshow(img, cmap="gray", vmin=low, vmax=high)
+
+    rgba = np.zeros((H, W, 4))
+    rgba[..., :3] = mpl.colors.to_rgb(mask_color)
+    rgba[..., 3] = mask * mask_alpha
+    overlay = ax.imshow(rgba, interpolation="nearest")
+    ax.set_title("Left-drag: add | Right-drag: erase | z: undo | x: clear", fontsize=9)
+    ax.axis("off")
+
+    history = []                # earlier mask states, for undo
+    last_button = {"value": 1}  # LassoSelector's callback does not report the button
+
+    def _refresh():
+        rgba[..., 3] = mask * mask_alpha
+        overlay.set_data(rgba)
+        fig.canvas.draw_idle()
+
+    def _on_press(event):
+        if event.button in (1, 3):
+            last_button["value"] = int(event.button)
+
+    def _on_select(verts):
+        if len(verts) < 3:
+            return
+        verts = np.asarray(verts, dtype=float)
+        # Only test pixels inside the outline's bounding box (much faster)
+        x0, y0 = np.clip(np.floor(verts.min(axis=0)).astype(int), 0, [W, H])
+        x1, y1 = np.clip(np.ceil(verts.max(axis=0)).astype(int) + 1, 0, [W, H])
+        if x1 <= x0 or y1 <= y0:
+            return
+        xx, yy = np.meshgrid(np.arange(x0, x1), np.arange(y0, y1))
+        points = np.column_stack([xx.ravel(), yy.ravel()])  # pixel centres
+        inside = MplPath(verts).contains_points(points).reshape(xx.shape)
+
+        value = last_button["value"] == 1
+        region = mask[y0:y1, x0:x1]  # a view: edits go straight into mask
+        if not np.any(region[inside] != value):
+            return
+        history.append(mask.copy())
+        region[inside] = value
+        _refresh()
+
+    def _on_key(event):
+        if event.key == "z" and history:
+            mask[:] = history.pop()  # in place, so the caller's array updates
+            _refresh()
+        elif event.key == "x" and mask.any():
+            history.append(mask.copy())
+            mask[:] = False
+            _refresh()
+
+    fig.canvas.mpl_connect("button_press_event", _on_press)
+    fig.canvas.mpl_connect("key_press_event", _on_key)
+    selector = LassoSelector(
+        ax, _on_select, button=[1, 3], props={"color": mask_color, "linewidth": 1.2}
+    )
+    fig._mask_selector = selector  # keep a reference, or the widget stops responding
+
+    if is_widget:
+        plt.show()
+    else:
+        # Desktop window: wait here until it is closed. Wait on THIS figure only
+        # (not plt.show(block=True)), so stale figures from earlier cells, which
+        # have no window, cannot break the event loop.
+        try:
+            fig.show()
+            while plt.fignum_exists(fig.number):
+                fig.canvas.start_event_loop(0.1)
+        finally:
+            plt.close(fig)  # never leave a frozen window behind after an error
+
+    return mask
